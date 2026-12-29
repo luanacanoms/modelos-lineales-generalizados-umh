@@ -1,0 +1,424 @@
+
+```{r setup, include=FALSE}
+# Configuramos el documento para que no muestre los mensajes de advertencia
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+
+# Cargamos los datos para que Quarto los conozca al compilar
+# IMPORTANTE: Si tus archivos están dentro de una carpeta, ajusta la ruta. 
+# Por ejemplo: readRDS("datos_equipos/equipo_04/cohorte.rds")
+cohorte <- readRDS("cohorte.rds")
+pp <- readRDS("pp.rds")
+```
+
+### 1. Análisis Exploratorio
+
+```{r p1-eda}
+library(tidyverse)
+
+# Agrupamos la fragilidad (x1) continua en tramos para calcular la proporción de fracturas
+grupos_cohorte <- cohorte |>
+  mutate(x1_grupo = cut(x1, breaks = 5)) |>
+  filter(!is.na(x1_grupo)) |>
+  group_by(x1_grupo, x2) |>
+  summarise(x1_mean = mean(x1), p_fractura = mean(ever), n = n(), .groups = "drop")
+
+# Visualización con rectas de tendencia
+ggplot(grupos_cohorte, aes(x = x1_mean, y = p_fractura, color = as.factor(x2))) +
+  geom_point(aes(size = n)) +
+  geom_smooth(aes(weight = n), method = "lm", se = FALSE, linewidth = 1) +
+  labs(title = "Proporción observada de fracturas por fragilidad y tratamiento",
+       x = "Fragilidad (x1 - media del tramo)", 
+       y = "Proporción de fractura",
+       color = "Tratamiento (x2)", size = "n")
+```
+
+
+#2. El error del OLS y el ajuste del GLM
+Aquí ajustamos ambos modelos y extraemos los resultados del GLM, que es el modelo correcto.
+
+```{r p1-ajuste-modelos}
+library(broom)
+
+# Ajuste del modelo lineal (OLS) - Incorrecto para respuestas binarias
+fit_ols <- lm(ever ~ x1 + as.factor(x2), data = cohorte)
+
+# Ajuste del modelo lineal generalizado (GLM) - Correcto
+fit_glm <- glm(ever ~ x1 + as.factor(x2), family = binomial(link = "logit"), data = cohorte)
+
+# Mostrar coeficientes del GLM en escala Odds Ratio
+tidy(fit_glm, exponentiate = TRUE, conf.int = TRUE)
+```
+
+#3. Comparación visual: Predicciones
+Este cuadro recreará el gráfico comparativo de las predicciones. El OLS se disparará fuera de los límites [0, 1], mientras que el GLM formará la curva sigmoide correcta
+
+```{r p1-comparacion-predicciones}
+# Rejilla de predicción de los modelos 
+grid <- expand_grid(
+  x1 = seq(min(cohorte$x1), max(cohorte$x1), length.out = 100),
+  x2 = c(0, 1)
+)
+
+grid$OLS <- predict(fit_ols, newdata = grid)                    
+grid$GLM <- predict(fit_glm, newdata = grid, type = "response") 
+
+grid_long <- pivot_longer(grid, cols = c(OLS, GLM),
+                          names_to = "modelo", values_to = "p_hat") |>
+  mutate(modelo = factor(modelo, levels = c("OLS", "GLM")))
+
+ggplot(grid_long, aes(x = x1, y = p_hat, color = as.factor(x2))) +
+  geom_line(linewidth = 1) +
+  geom_hline(yintercept = c(0, 1), linetype = "dashed") +
+  facet_wrap(~ modelo) +
+  labs(title = "Predicciones de probabilidad: OLS vs GLM logístico",
+       x = "Fragilidad ósea (x1)", y = "Probabilidad de fractura predicha",
+       color = "Tratamiento (x2)")
+```
+
+#4. Diagnóstico: Residuos OLS frente a GLM
+Finalmente, utilizamos el código exacto de la Unidad 1.1 para demostrar que los residuos de OLS fallan rotundamente y los de GLM presentan un comportamiento mucho mejor.
+
+```{r p1-comparacion-residuos}
+library(performance)
+library(patchwork)
+library(see) # Esta librería es esencial para que plot() genere un objeto ggplot
+
+# Residuos medios por tramos (observado - predicho)
+b_ols <- performance::binned_residuals(fit_ols, residuals = "response")
+b_glm <- performance::binned_residuals(fit_glm, residuals = "response")
+
+p_ols <- plot(b_ols) + labs(title = "OLS (modelo lineal de probabilidad)")
+p_glm <- plot(b_glm) + labs(title = "GLM logístico")
+
+patchwork::wrap_plots(p_ols, p_glm, nrow = 2) +
+  patchwork::plot_annotation(title = "Residuos medios por tramos: OLS vs GLM")
+```
+
+```{r p1-interpretacion}
+library(broom)
+library(marginaleffects)
+
+# 1. Recuperamos el modelo base
+mod_base <- glm(ever ~ x1 + as.factor(x2), family = binomial(link = "logit"), data = cohorte)
+
+# a) Coeficientes crudos (log-odds). 
+# No son probabilidades directas porque la relación no es lineal, es sigmoidea.
+tidy(mod_base)
+
+# b) Odds Ratios con Intervalos de Confianza (Escala multiplicativa del riesgo relativo)
+tidy(mod_base, exponentiate = TRUE, conf.int = TRUE)
+
+# c) Efectos Marginales Medios (AME - Escala absoluta de probabilidad)
+avg_slopes(mod_base)
+
+# d) Estimación de riesgo para una paciente nueva (Ej: Alta fragilidad x1 = 1.5, Sin tratamiento x2 = 0)
+paciente_nueva <- data.frame(x1 = 1.5, x2 = 0)
+predict(mod_base, newdata = paciente_nueva, type = "response")
+```
+
+Justificación Clínica:
+
+● ¿Por qué el coeficiente crudo no es una probabilidad? Porque el modelo logístico utiliza un enlace logit para mantener las predicciones entre 0 y 1. Un aumento de 1 unidad en $x_1$ no suma una cantidad fija a la probabilidad, sino al logaritmo de las odds (ventaja).
+
+● Interpretación del OR: El tratamiento (x2=1) tiene un OR menor a 1 (efecto protector), lo que indica que, a igualdad de fragilidad, el tratamiento reduce significativamente las odds de sufrir una fractura. La fragilidad (x1) tiene un OR mayor a 1, multiplicando el riesgo de fractura por cada unidad de aumento.
+
+● Interpretación del AME: El tratamiento reduce la probabilidad absoluta de fractura en promedio poblacional, lo que representa una métrica aplicable directamente a la toma de decisiones clínicas.
+
+
+¿Protege por igual a todas? (Contraste de Interacción y Modelos)
+
+# 2. La pregunta es si el efecto del fármaco depende de lo frágil que sea el hueso del paciente. Para ello, necesitamos un modelo con interacción (`x1:x2`).
+
+```{r p1-interaccion-seleccion}
+# Ajustamos el modelo con interacción
+mod_inter <- glm(ever ~ x1 * as.factor(x2), family = binomial(link = "logit"), data = cohorte)
+
+# Contraste de Razón de Verosimilitudes (LRT) 
+anova(mod_base, mod_inter, test = "LRT")
+
+# Comparación por AIC y BIC
+glance_base <- glance(mod_base) |> dplyr::select(AIC, BIC, deviance) |> dplyr::mutate(Modelo = "Base (Sin Interacción)")
+glance_inter <- glance(mod_inter) |> dplyr::select(AIC, BIC, deviance) |> dplyr::mutate(Modelo = "Con Interacción (x1:x2)")
+rbind(glance_base, glance_inter)
+```
+
+Al comparar ambos ajustes, observamos que el modelo base (sin interacción) es preferible, ya que presenta un AIC menor (948.08 frente a 949.69) y es penalizado en menor medida por el BIC (962.16 frente a 968.47).
+Decisión: Elegimos el modelo base. Desde el punto de vista clínico, esto indica que el fármaco protege de forma constante, reduciendo el riesgo de fractura independientemente del nivel de fragilidad inicial que presente la paciente.
+
+#3. Evaluación del Modelo y Calibración (AUC y Hosmer-Lemeshow)
+
+Vamos a evaluar el modelo elegido (el `mod_base`) en su capacidad para discriminar y calibrar (si las probabilidades predichas se acercan a las reales).
+
+```{r p1-evaluacion-diagnostico}
+library(performance)
+library(pROC)
+
+# a) Curva ROC y AUC (Área bajo la curva - Discriminación)
+roc_obj <- roc(cohorte$ever, fitted(mod_base))
+plot(roc_obj, main = "Curva ROC - Modelo Base", col = "blue", lwd = 2, print.auc = TRUE)
+
+# b) Calibración: Gráfico y Test de Hosmer-Lemeshow
+performance_hosmer(mod_base, n_bins = 10)
+
+# c) Gráfico de calibración visual (Residuos por tramos)
+binned_residuals(mod_base, residuals = "response")
+```
+
+4. Respuesta al cliente y recomendación accionable
+
+¿Quién se fractura y cuánto influyen la fragilidad (x1) y el tratamiento (x2)?
+
+El riesgo de sufrir una fractura se incrementa significativamente a medida que aumenta la fragilidad ósea (x1). Sin embargo, la administración del tratamiento preventivo (x2) ha demostrado ser un factor protector robusto. Al evaluar el modelo, comprobamos empíricamente que el fármaco protege por igual a todas las pacientes; no hay interacción significativa entre la fragilidad y el tratamiento (el modelo base es preferible por su menor AIC: 948.08 frente a 949.69). El fármaco reduce el riesgo de fractura independientemente de si la paciente parte de una fragilidad leve o severa.
+
+A nivel de evaluación diagnóstica, el modelo clasifica el riesgo con una capacidad discriminativa aceptable (AUC = 0.696), con un buen comportamiento de los residuos por tramos y sin problemas de separación completa en la muestra.
+
+Recomendación accionable:
+
+Se recomienda protocolizar la prescripción del tratamiento preventivo para las pacientes en riesgo. Dado que el tratamiento ejerce su efecto protector en todo el espectro de fragilidad ósea evaluado, no se requiere reservar el fármaco únicamente para los casos más graves; todas las pacientes se benefician sustancialmente de la intervención terapéutica.
+
+Pregunta 3 - Endotipo (Respuesta Nominal)
+
+```{r p3-endotipo-nominal}
+# Paquetes necesarios
+library(nnet)
+library(broom)
+
+# 1. Asegurar que la variable es categórica (factor)
+cohorte$clase_nom <- as.factor(cohorte$clase_nom)
+
+# 2. Ajuste del modelo multinomial
+mod_nom <- multinom(clase_nom ~ x1 + as.factor(x2), data = cohorte, trace = FALSE)
+
+# 3. Interpretar Odds Ratios relativos a la categoría base
+tidy(mod_nom, exponentiate = TRUE, conf.int = TRUE)
+
+# 4. Predicción para perfiles extremos (ej: baja/alta fragilidad con y sin tratamiento)
+perfiles_nom <- data.frame(x1 = c(-1.5, 1.5, -1.5, 1.5), x2 = c(0, 0, 1, 1))
+predict(mod_nom, newdata = perfiles_nom, type = "class")
+
+# 5. Matriz de confusión frente a la clase modal
+pred_clase <- predict(mod_nom, type = "class")
+cat("--- Matriz de Confusión ---\n")
+table(Predicho = pred_clase, Observado = cohorte$clase_nom)
+
+cat("\n--- Frecuencia Real (Clase Modal) ---\n")
+table(cohorte$clase_nom)
+```
+
+2. Pregunta 4: Estadio de la osteoporosis (Ordinal)
+
+La variable sever_ord mide el nivel de severidad y posee una progresión natural ordenada. Se utiliza un modelo de odds proporcionales. Es esencial verificar la premisa de que el efecto de x1 y x2 se mantiene constante en las transiciones entre los distintos niveles de severidad.
+
+
+
+### Pregunta 4 - Estadio (Respuesta Ordinal)
+
+```{r p4-estadio-ordinal}
+library(MASS)
+
+# 1. Asegurar que sever_ord es un factor ORDENADO
+cohorte$sever_ord <- as.ordered(cohorte$sever_ord)
+
+# 2. Ajuste del modelo de odds proporcionales
+mod_ord <- polr(sever_ord ~ x1 + as.factor(x2), data = cohorte, Hess = TRUE)
+
+# 3. Odds Ratio acumulado común
+exp(coef(mod_ord))
+
+# 4. Comprobación empírica del supuesto de proporcionalidad
+# Extraemos los niveles reales de la variable
+niveles <- levels(cohorte$sever_ord)
+
+# Creamos cortes dicotómicos basados en los dos primeros niveles
+cohorte$corte1 <- as.integer(cohorte$sever_ord <= niveles[1])
+cohorte$corte2 <- as.integer(cohorte$sever_ord <= niveles[2])
+
+# Ajustamos logísticas separadas
+c1 <- glm(corte1 ~ x1 + as.factor(x2), family = binomial, data = cohorte)
+c2 <- glm(corte2 ~ x1 + as.factor(x2), family = binomial, data = cohorte)
+
+# Comparamos los betas individuales (deben ser similares al -beta del modelo ordinal)
+rbind(
+  corte_1 = coef(c1)[-1],
+  corte_2 = coef(c2)[-1],
+  `-beta (ordinal)` = -coef(mod_ord)
+)
+```
+
+3. Apoyo: Control de calidad (Binomial agrupada)
+
+Esta tarefa regressa aos dados da Pregunta 1. Em vez de avaliar paciente a paciente (0 ou 1), vais agrupar os dados por tramos de fragilidade e tratamento, transformando o problema numa contagem de fraturas (`casos`) sobre o total de pacientes no grupo (`n`). Isto permite usar o teste formal de qualidade Chi-quadrado.```
+
+# Apoyo - Control de Calidad (Binomial Agrupada)
+
+```{r p1-bondad-ajuste}
+library(dplyr)
+
+# 1. Agrupar la variable dicotómica en formato binomial
+cohorte_agrupada <- cohorte |>
+  mutate(x1_grupo = cut(x1, breaks = 5)) |>
+  filter(!is.na(x1_grupo)) |>
+  group_by(x1_grupo, x2) |>
+  summarise(casos = sum(ever), n = n(), x1_media = mean(x1), .groups = "drop")
+
+# 2. Ajustar el modelo usando cbind(éxitos, fracasos)
+mod_bin_agrupado <- glm(cbind(casos, n - casos) ~ x1_media + as.factor(x2), 
+                        family = binomial(link = "logit"), data = cohorte_agrupada)
+
+# 3. Contraste χ² (Deviance y Pearson)
+dev <- deviance(mod_bin_agrupado)
+gl <- df.residual(mod_bin_agrupado)
+p_val_dev <- pchisq(dev, gl, lower.tail = FALSE)
+
+pearson_stat <- sum(residuals(mod_bin_agrupado, type = "pearson")^2)
+p_val_pearson <- pchisq(pearson_stat, gl, lower.tail = FALSE)
+
+# Resultados del test de bondad de ajuste
+data.frame(
+  Estadistico = c("Deviance", "Pearson"),
+  Valor = round(c(dev, pearson_stat), 2),
+  Grados_Libertad = c(gl, gl),
+  P_Value = round(c(p_val_dev, p_val_pearson), 4)
+)
+```
+
+Conclusiones y Respuestas al Cliente (Preguntas 3 y 4)
+
+Sobre el Estadio de la Osteoporosis (Pregunta 4):
+
+El ajuste del modelo ordinal de odds proporcionales es adecuado, ya que se comprueba empíricamente que los coeficientes no varían de forma drástica entre los distintos puntos de corte (se cumple el supuesto de proporcionalidad). El OR acumulado para el tratamiento es menor a 1 (aprox. 0.53), lo que indica que las mujeres que reciben tratamiento se encuentran, en general, en estadios más leves de la enfermedad.
+
+Advertencia crucial: Dado que el estadio y el tratamiento se registran simultáneamente en la visita inicial, esta asociación responde a un patrón de indicación médica o selección, y no autoriza a afirmar que el tratamiento tenga un efecto causal directo sobre la reducción del estadio.
+
+Control de Calidad del Modelo Base (Apoyo):Para validar el modelo logístico de la Pregunta 1, se agrupó la variable continua (fragilidad) en tramos. Esto es fundamental porque el contraste $\chi^2$ requiere un tamaño de celda suficiente (frecuencias esperadas adecuadas) para que la aproximación estadística sea válida. Los resultados del test arrojan p-valores superiores a 0.05 (Deviance p ≈ 0.29, Pearson p ≈ 0.28). Por lo tanto, no hay evidencia para rechazar el modelo; concluimos que nuestro modelo logístico tiene una excelente bondad de ajuste y está bien calibrado para los datos.
+
+# Pregunta 5 - El peso de la clínica (Modelos Mixtos)
+
+```{r p5-modelo-mixto-icc}
+library(lme4)
+
+# 1. Ajuste del modelo mixto con intercepto aleatorio por centro (m_int)
+m_int <- glmer(ever ~ x1 + as.factor(x2) + (1 | centro), family = binomial, data = cohorte)
+
+# 2. Reproducción del cálculo de R2 y ICC
+s2_f <- var(drop(model.matrix(m_int) %*% fixef(m_int)))   # varianza de efectos fijos
+s2_u <- as.data.frame(VarCorr(m_int))$vcov[1]             # varianza entre centros (intercepto)
+s2_e <- pi^2 / 3                                          # varianza residual latente (escala logit)
+total <- s2_f + s2_u + s2_e
+
+# 3. Resultados de varianza
+round(c(s2_f            = s2_f,
+        R2_marginal     = s2_f / total,
+        R2_condicional  = (s2_f + s2_u) / total,
+        ICC_ajustado    = s2_u / (s2_u + s2_e),
+        ICC_no_ajustado = s2_u / total), 3)
+```
+
+# 2. Teste da Pendente Aleatória e Correlação
+
+Aqui aplicamos o teu código para verificar se faz sentido o efeito da fragilidade (`x1`) variar de clínica para clínica, ajustando o modelo com correlação (`m_slope`) e sem correlação (`m_zcp`).
+
+
+```{r p5-pendiente-aleatoria}
+# Modelo con pendiente aleatoria correlacionada con el intercepto
+m_slope <- glmer(ever ~ x1 + as.factor(x2) + (1 + x1 | centro), family = binomial, data = cohorte)
+
+# Modelo ZCP (Zero Correlation Parameter)
+m_zcp <- glmer(ever ~ x1 + as.factor(x2) + (1 + x1 || centro), family = binomial, data = cohorte)
+
+# Contraste LRT para evaluar si la correlación aporta al modelo
+anova(m_zcp, m_slope)
+
+# Contraste LRT para evaluar si necesitamos la pendiente aleatoria frente al modelo base (solo intercepto)
+anova(m_int, m_slope)
+```
+
+# 3. Diagnóstico (Normalidade dos Efeitos Aleatórios)
+
+Usamos o código da professora para extrair os interceptos calculados para cada centro e ver se têm distribuição normal.
+
+```{r p5-diagnostico-ranef}
+library(ggplot2)
+
+# Extraemos los valores de los interceptos aleatorios (condval)
+re_coh <- data.frame(condval = ranef(m_int)$centro[[1]])
+
+# Gráfico Q-Q
+ggplot(re_coh, aes(sample = condval)) +
+  stat_qq() +
+  stat_qq_line(linetype = "dashed", color = "firebrick") +
+  labs(title = "Normalidad de los Interceptos por Centro",
+       x = "Cuantil teórico N(0, 1)", 
+       y = "Intercepto aleatorio estimado (log-odds)")
+
+# Test de Shapiro-Wilk para los interceptos
+shapiro.test(re_coh$condval)
+```
+
+
+# Pregunta 2 - Supervivencia y Censura (Unidad 1.5)
+
+```{r p2-ajuste-supervivencia}
+library(broom)
+library(ggplot2)
+library(dplyr)
+
+# Convertimos 'periodo' a número explícitamente para poder calcular el logaritmo
+pp$periodo_num <- as.numeric(as.character(pp$periodo))
+
+# Comparamos formas del riesgo base
+mod_base_factor <- glm(y ~ as.factor(periodo_num) + x1 + as.factor(x2), family = binomial("cloglog"), data = pp)
+mod_base_lineal <- glm(y ~ periodo_num + x1 + as.factor(x2), family = binomial("cloglog"), data = pp)
+mod_base_log    <- glm(y ~ log(periodo_num) + x1 + as.factor(x2), family = binomial("cloglog"), data = pp)
+
+# Elegimos el modelo con menor AIC 
+AIC(mod_base_factor, mod_base_lineal, mod_base_log)
+
+# Reportamos los Hazard Ratios (HR) del modelo elegido (ej. logarítmico)
+tidy(mod_base_log, exponentiate = TRUE, conf.int = TRUE)
+```
+
+# 2. Fragilidad de Centro
+
+
+```{r p2-fragilidad-centro}
+library(lme4)
+
+# Ajuste del modelo de fragilidad (usando periodo_num)
+mod_frailty <- glmer(y ~ log(periodo_num) + x1 + as.factor(x2) + (1 | centro), 
+                     family = binomial("cloglog"), data = pp)
+
+# Contraste de varianza (Corrección de frontera dividiendo el p-value entre 2)
+lrt_stat <- 2 * (logLik(mod_frailty) - logLik(mod_base_log))
+p_value_corregido <- 0.5 * pchisq(as.numeric(lrt_stat), df = 1, lower.tail = FALSE)
+cat("P-value corregido para el efecto del centro:", p_value_corregido, "\n")
+```
+
+# 3. Diagnóstico y Proporcionalidad
+
+```{r p2-diagnostico-supervivencia}
+# 1. Contraste de Proporcionalidad (Interacción x2 con el tiempo)
+mod_prop <- glm(y ~ log(periodo_num) + x1 + as.factor(x2) + as.factor(x2):log(periodo_num), 
+                family = binomial("cloglog"), data = pp)
+anova(mod_base_log, mod_prop, test = "LRT")
+
+# 2. Residuos de Martingala (para revisar la linealidad de x1)
+pp$res_martingala <- residuals(mod_base_log, type = "response")
+ggplot(pp, aes(x = x1, y = res_martingala)) +
+  geom_point(alpha = 0.2) +
+  geom_smooth(method = "loess", color = "red") +
+  labs(title = "Residuos de Martingala vs x1", x = "Fragilidad (x1)", y = "Residuo")
+
+# 3. Índice C (usando los datos originales de 'cohorte')
+library(survival)
+cox_equiv <- coxph(Surv(tiempo, ever) ~ x1 + as.factor(x2), data = cohorte)
+summary(cox_equiv)$concordance
+```
+
+# Anexos
+
+**ANEXO: Código Completo y Preparación de Datos (Anexo B y D)**  
+El código íntegro en R, correspondiente a la carga de datos (Anexo B), así como a la limpieza, estructuración y modelización estadística (Anexo D), ha sido documentado de forma independiente para facilitar su lectura y reducir la extensión de este informe.   
+
+Puede consultarse en su totalidad en el repositorio oficial del equipo a través del siguiente enlace:  
+[https://github.com/GLM-2026/proy1-04-Bliss/blob/main/codigo_anexo.R](https://github.com/GLM-2026/proy1-04-Bliss/blob/main/codigo_anexo.R)
