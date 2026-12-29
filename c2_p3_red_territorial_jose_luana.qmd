@@ -1,0 +1,298 @@
+---
+title: "Caso 2 · Tarea 3: Dirección de red territorial"
+author: "Luana Cano (Equipo 18)"
+format:
+  html:
+    toc: true
+    code-fold: false
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+
+library(tidyverse)
+library(glmmTMB)
+
+SEMILLA_CURSO <- 20252026L
+set.seed(SEMILLA_CURSO)
+theme_set(theme_minimal(base_size = 12))
+```
+
+```{r}
+#| label: carga-datos
+
+url_base <- "https://raw.githubusercontent.com/asunmayoral/GLM/master/caso2/datos_equipos_auto/equipo_18/"
+cartera  <- read_csv(paste0(url_base, "cartera.csv"), show_col_types = FALSE)
+```
+
+## Modelo que se va a estudiar: OLRE de la P2 con efectos de agencia y región
+
+¿Qué es cada observación? Una póliza. Hay 2.924, repartidas en 30 agencias, y cada agencia pertenece a una de 6 regiones: póliza → agencia → región.
+
+Respuesta: `n_siniestros`, con offset `log(antiguedad)`, igual que en la P2: se modela la tasa de siniestros por año.
+
+MODELO: Yᵢⱼₖ \~ Poisson(μᵢⱼₖ), log μᵢⱼₖ = log(tᵢ) + xᵢᵀβ + εᵢ + u_k + v_jk, con εᵢ \~ N(0, σ²_cli), u_k \~ N(0, σ²_reg) y v_jk \~ N(0, σ²_ag)
+
+-   xᵢᵀβ es la tarifa de la P2 (las siete variables del cliente); e\^β son los IRR de siempre.
+-   εᵢ es el efecto propio de cada póliza (OLRE): la diferencia entre clientes con la misma ficha. Es el modelo elegido en la P2.
+-   u_k y v_jk son los efectos aleatorios de la región k y de la agencia j dentro de ella. Si existen, e\^v es cuánto multiplica una agencia la tasa de sus clientes frente a una agencia típica con los mismos clientes.
+-   La pregunta es si, además de las características del cliente y de su propia variabilidad, la agencia o la región cambian su tasa: si σ²_reg y σ²_ag son mayores que 0.
+
+## ¿Es cosa de la **agencia**, de la **región** o de los clientes que les han tocado? ¿Hay alguna agencia en la que debamos **intervenir**? Y vamos a abrir una agencia: ¿qué siniestralidad tenemos que prever para sus clientes?
+
+## Preparación de los datos
+
+```{r}
+#| label: p3-preparacion
+
+cartera <- cartera |>
+  dplyr::mutate(
+    edad_tramo    = factor(edad_tramo, levels = c("18-25", "25-35", "35-65", "65+")),
+    uso           = factor(uso, levels = c("particular", "comercial")),
+    tipo_vehiculo = factor(tipo_vehiculo, levels = c("turismo", "moto", "furgoneta")),
+    combustible   = factor(combustible, levels = c("gasolina", "diesel")),
+    id_region     = factor(id_region),
+    id_agencia    = factor(id_agencia),
+    id_obs        = factor(seq_len(dplyr::n())))
+```
+
+Las variables de la tarifa pasan a factor con las mismas referencias que en la P2. Región y agencia son los grupos de los efectos aleatorios, e `id_obs` identifica cada póliza para el OLRE.
+
+## Exploración: la tasa de cada agencia
+
+```{r}
+#| label: p3-tasas-agencia
+#| fig-width: 7
+#| fig-height: 4
+
+tasa_global <- sum(cartera$n_siniestros) / sum(cartera$antiguedad)
+
+tasa_agencia <- cartera |>
+  dplyr::group_by(region = id_region, agencia = id_agencia) |>
+  dplyr::summarise(polizas = dplyr::n(), tasa = sum(n_siniestros) / sum(antiguedad), .groups = "drop")
+summary(tasa_agencia[, c("polizas", "tasa")])
+
+ggplot(tasa_agencia, aes(region, tasa, colour = region)) +
+  geom_hline(yintercept = tasa_global, linetype = 2, colour = "grey50") +
+  stat_summary(fun = mean, geom = "crossbar", width = 0.6, colour = "grey25") +
+  geom_jitter(width = 0.15, height = 0, size = 2, alpha = 0.8) +
+  scale_y_log10() +
+  labs(x = "región", y = "siniestros por año de póliza (escala log)") +
+  theme(legend.position = "none")
+```
+
+Cada punto es una agencia, a la altura de su tasa bruta (siniestros / años de póliza); la barra es la media de las agencias de cada región y la línea discontinua, la tasa global.
+
+**Conclusión:** Cada región tiene 5 agencias y cada agencia entre 79 y 118 pólizas. Las tasas brutas de las agencias van de 0,08 a 0,23 siniestros por año, alrededor de una tasa global de 0,151: es la diferencia que ve la dirección. Las regiones se parecen más entre sí que las agencias. El gráfico no dice si esas diferencias son de la agencia, de sus clientes o del azar: con unas 100 pólizas, la tasa de una agencia oscila mucho por casualidad. Eso lo responde el modelo.
+
+## Modelo base: ¿OLRE o binomial negativa con agrupamiento?
+
+### El OLRE de la P2, con y sin agrupamiento
+
+```{r}
+#| label: p3-base
+
+f_tarifa <- n_siniestros ~ edad_tramo + I(potencia_cv / 10) + log2(densidad) + log2(km_anuales) +
+  uso + tipo_vehiculo + combustible + offset(log(antiguedad))
+
+m_olre      <- glmmTMB(update(f_tarifa, . ~ . + (1 | id_obs)), family = poisson, data = cartera)
+m_olre_terr <- glmmTMB(update(f_tarifa, . ~ . + (1 | id_region/id_agencia) + (1 | id_obs)),
+                       family = poisson, data = cartera)
+VarCorr(m_olre_terr)
+
+# H0: varianzas de región y de agencia = 0; nula del LR: mezcla 1/4 χ²₀ + 1/2 χ²₁ + 1/4 χ²₂
+LR_olre <- max(0, 2 * as.numeric(logLik(m_olre_terr) - logLik(m_olre)))
+c(LR = LR_olre, p_valor = 0.5  * pchisq(LR_olre, 1, lower.tail = FALSE) +
+                          0.25 * pchisq(LR_olre, 2, lower.tail = FALSE)) |> round(4)
+```
+
+`m_olre` es el modelo elegido en la P2: la tarifa con un efecto aleatorio por póliza. `m_olre_terr` le añade el agrupamiento: región y agencia dentro de región. Son modelos anidados y se comparan con un LRT con corrección de frontera: como se contrasta que dos varianzas valen 0, el borde de lo posible, la distribución nula del LR es la mezcla ¼ χ²₀ + ½ χ²₁ + ¼ χ²₂ (Self y Liang, 1987; Stram y Lee, 1994).
+
+**Conclusión:** Con el OLRE, el agrupamiento no aporta nada. Al añadir región y agencia, sus desviaciones típicas salen prácticamente 0 y toda la variabilidad extra se queda en la de las pólizas (σ = 0,87, la misma de la P2). El LR vale 0 (p = 0,75), así que no se rechaza el OLRE frente al modelo con los tres efectos aleatorios.
+
+### La binomial negativa con agrupamiento, frente al OLRE
+
+```{r}
+#| label: p3-nb2
+
+m_nb2      <- glmmTMB(f_tarifa, family = nbinom2, data = cartera)
+m_nb2_reg  <- update(m_nb2, . ~ . + (1 | id_region))
+m_nb2_ag   <- update(m_nb2, . ~ . + (1 | id_agencia))
+m_nb2_terr <- update(m_nb2, . ~ . + (1 | id_region/id_agencia))
+
+mods_base <- list(olre = m_olre, olre_region_agencia = m_olre_terr,
+                  nb2 = m_nb2, nb2_region = m_nb2_reg, nb2_agencia = m_nb2_ag,
+                  nb2_region_agencia = m_nb2_terr)
+data.frame(AIC = sapply(mods_base, AIC), BIC = sapply(mods_base, BIC)) |> round(1)
+```
+
+La NB2 de la P2, sola y con región, con agencia y con agencia anidada en región. OLRE y NB2 no son modelos anidados, así que se comparan por AIC y BIC.
+
+**Conclusión:** Con la NB2 el agrupamiento sí mejora algo el AIC (de 5.520,2 a 5.517,1 con la agencia), pero el OLRE sin agrupamiento es claramente mejor que cualquier NB2 con agrupamiento: AIC 5.487,3 frente a 5.517,1 de la mejor, unos 30 puntos menos; el BIC dice lo mismo (5.559,1 frente a 5.594,9). El efecto por póliza del OLRE describe la diferencia entre clientes mejor que la NB2, y esa diferencia pesa mucho más que el territorio. **Modelo de trabajo: el OLRE de la P2, sin agrupamiento.** Todo lo que sigue se hace con él.
+
+## ¿Es cosa de la agencia, de la región o de los clientes?
+
+### Región y agencia en el OLRE
+
+```{r}
+#| label: p3-territorio
+
+lrt_frontera <- \(m0, m1) {
+  lr <- max(0, 2 * as.numeric(logLik(m1) - logLik(m0)))
+  c(LR = lr, p_valor = 0.5 * pchisq(lr, df = 1, lower.tail = FALSE))
+}
+m_olre_reg <- update(m_olre, . ~ . + (1 | id_region))
+m_olre_ag  <- update(m_olre, . ~ . + (1 | id_agencia))
+rbind(region  = lrt_frontera(m_olre, m_olre_reg),
+      agencia = lrt_frontera(m_olre, m_olre_ag)) |> round(4)
+
+m_olre_reg_fijo <- update(m_olre, . ~ . + id_region)
+m_olre_ag_fijo  <- update(m_olre, . ~ . + id_agencia)
+fijo <- \(m1) {
+  a <- anova(m_olre, m1)
+  c(gl = a$`Chi Df`[2], LR = a$Chisq[2], p_valor = a$`Pr(>Chisq)`[2], AIC = AIC(m1), BIC = BIC(m1))
+}
+rbind(olre         = c(gl = NA, LR = NA, p_valor = NA, AIC = AIC(m_olre), BIC = BIC(m_olre)),
+      region_fija  = fijo(m_olre_reg_fijo),
+      agencia_fija = fijo(m_olre_ag_fijo)) |> round(3)
+```
+
+Primero, cada nivel por separado como efecto aleatorio, con el p-valor dividido entre 2 por la frontera. Después, como comprobación que no depende de estimar una varianza, región y agencia como factores fijos: contrastan si, con los mismos clientes, las 6 regiones (o las 30 agencias) tienen la misma tasa.
+
+**Conclusión:** Como efectos aleatorios, ni la región ni la agencia aportan nada al OLRE: su varianza sale 0 (LR = 0, p = 0,5 en los dos casos). Como factores fijos hay algún indicio, pero débil. La agencia es significativa (LR = 45,9 con 29 gl, p = 0,024), pero empeora el AIC (5.499,5 frente a 5.487,3): gasta 29 parámetros para una mejora pequeña. La región también es significativa (LR = 14,2 con 5 gl, p = 0,014) y baja el AIC en 4 puntos (5.483,1), pero el BIC la rechaza con claridad (5.584,8 frente a 5.559,1). No hay evidencia suficiente de que el territorio cambie la tasa: queda, como mucho, un indicio débil entre regiones, que no justifica meterlo en la tarifa.
+
+**El modelo final es el OLRE de la P2, sin región ni agencia.**
+
+### ¿Les han tocado clientes distintos a las agencias?
+
+```{r}
+#| label: p3-reparto
+
+sd_cli <- attr(VarCorr(m_olre)$cond$id_obs, "stddev")[[1]]
+s2_cli <- sd_cli^2
+confint(m_olre, parm = "theta_")
+c(rango_clientes_inf = exp(-1.96 * sd_cli), rango_clientes_sup = exp(1.96 * sd_cli)) |> round(3)
+
+cartera$esperado <- exp(predict(m_olre, type = "link", re.form = NA) + s2_cli / 2)
+por_agencia <- cartera |>
+  dplyr::group_by(region = id_region, agencia = id_agencia) |>
+  dplyr::summarise(polizas        = dplyr::n(),
+                   tasa_observada = sum(n_siniestros) / sum(antiguedad),
+                   tasa_clientes  = sum(esperado) / sum(antiguedad),
+                   obs_esp        = sum(n_siniestros) / sum(esperado), .groups = "drop")
+summary(por_agencia[, c("tasa_observada", "tasa_clientes", "obs_esp")])
+```
+
+`sd_cli` es la desviación típica del efecto por póliza, con su intervalo; el rango es el multiplicador del 95 % de los clientes frente a uno típico con su misma ficha. `esperado` son los siniestros que la tarifa espera de cada póliza sin conocerla, e\^(η + σ²/2). Con ellos, `tasa_clientes` es la tasa que tendría cada agencia solo por el perfil de sus clientes y `obs_esp`, el cociente entre sus siniestros observados y los esperados.
+
+**Conclusión:** Lo que más diferencia a los clientes es su propio riesgo. Entre clientes con la misma ficha, la desviación típica del efecto propio es 0,87 (IC 0,80–0,95): el 95 % de ellos tiene entre 0,18 y 5,5 veces la tasa de un cliente típico con su ficha. Con esa variabilidad, la tasa de una agencia de unas 100 pólizas oscila mucho por puro azar. Tampoco es cosa de los clientes que les han tocado: el perfil de clientes apenas cambia entre agencias (tasa esperada de 0,13 a 0,17), mientras que lo observado va de 0,08 a 0,23 (de un 39 % menos a un 62 % más de lo que corresponde a sus clientes). Si esas diferencias son de la agencia lo dice el modelo, agencia por agencia, en el apartado siguiente.
+
+## ¿Hay alguna agencia en la que debamos intervenir?
+
+```{r}
+#| label: p3-agencias
+#| fig-width: 7
+#| fig-height: 7
+
+# BLUP del efecto de cada agencia en el OLRE con efecto aleatorio de agencia (m_olre_ag, de p3-territorio)
+re_ag <- ranef(m_olre_ag, condVar = TRUE)$cond$id_agencia
+se_ag <- sqrt(as.numeric(attr(re_ag, "condVar")))
+
+df_blup <- tibble::tibble(agencia     = rownames(re_ag),
+                          factor_tasa = exp(re_ag[, 1]),
+                          inf         = exp(re_ag[, 1] - 1.96 * se_ag),
+                          sup         = exp(re_ag[, 1] + 1.96 * se_ag)) |>
+  dplyr::left_join(dplyr::select(por_agencia, agencia, obs_esp), by = "agencia") |>
+  dplyr::arrange(obs_esp) |>
+  dplyr::mutate(agencia = forcats::fct_inorder(agencia))
+
+summary(df_blup[, c("obs_esp", "factor_tasa")])
+
+ggplot(df_blup, aes(y = agencia)) +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey40") +
+  geom_segment(aes(x = obs_esp, xend = factor_tasa, yend = agencia), colour = "grey85") +
+  geom_point(aes(x = obs_esp, colour = "En bruto (observados / esperados)"), size = 2) +
+  geom_pointrange(aes(x = factor_tasa, xmin = inf, xmax = sup,
+                      colour = "Efecto de la agencia según el modelo (BLUP)"), size = 0.3) +
+  scale_colour_manual(values = c("En bruto (observados / esperados)"           = "grey60",
+                                 "Efecto de la agencia según el modelo (BLUP)" = "steelblue")) +
+  scale_x_continuous(labels = \(x) scales::percent(x - 1, accuracy = 1)) +
+  labs(x = "siniestros frente a lo que corresponde a sus clientes", y = "agencia", colour = NULL) +
+  theme(legend.position = "bottom")
+
+cartera[which.max(cartera$n_siniestros), c("n_siniestros", "antiguedad", "id_agencia")]
+```
+
+Para cada agencia, cuántos siniestros da por encima o por debajo de lo que corresponde a sus clientes. En gris, el descriptivo: sus siniestros observados divididos entre los que espera la tarifa para sus clientes (ya relativizado por el número de pólizas y su exposición). En azul, el efecto de la agencia que estima el OLRE con efecto aleatorio de agencia (e\^BLUP), con su intervalo al 95 %: cuánto de esa diferencia atribuye el modelo a la agencia. La última línea es la póliza con más siniestros de la cartera.
+
+**Conclusión:** Ninguna agencia requiere actuación. En bruto las agencias parecen muy distintas, de un 39 % menos a un 62 % más de siniestros de los que corresponden a sus clientes (y las regiones, de 0,13 a 0,17 siniestros por año, en la exploración inicial). Pero el modelo no atribuye nada de eso a la agencia: como la varianza entre agencias se estima en 0, todos los BLUP valen exactamente 0 %, sin diferencias entre las 30 agencias. Lo que se ve en bruto es variabilidad de los clientes: con unas 100 pólizas por agencia y clientes tan distintos entre sí, unos pocos clientes con muchos siniestros mueven mucho la tasa de una agencia. La agencia 24, la de mayor exceso (+62 %), lo ilustra: tiene la póliza con más siniestros de toda la cartera, 23 en 6,6 años. Es un asunto de ese cliente, no de la agencia. Depende de los clientes y su variabilidad.
+
+## ¿Qué siniestralidad tenemos que prever para los clientes de una agencia nueva?
+
+```{r}
+#| label: p3-clientes
+
+clientes <- data.frame(
+  cliente       = c("A - Joven urbano", "B - Familiar rural", "C - Moto en ciudad",
+                    "D - Furgoneta comercial", "E - Conductor mayor"),
+  edad_tramo    = factor(c("18-25", "35-65", "25-35", "35-65", "65+"), levels = levels(cartera$edad_tramo)),
+  potencia_cv   = c(110, 120, 70, 130, 90),
+  densidad      = c(2500, 60, 4000, 500, 300),
+  km_anuales    = c(15000, 12000, 8000, 35000, 6000),
+  uso           = factor(c("particular", "particular", "particular", "comercial", "particular"),
+                         levels = levels(cartera$uso)),
+  tipo_vehiculo = factor(c("turismo", "turismo", "moto", "furgoneta", "turismo"),
+                         levels = levels(cartera$tipo_vehiculo)),
+  combustible   = factor(c("gasolina", "diesel", "gasolina", "diesel", "gasolina"),
+                         levels = levels(cartera$combustible)),
+  antiguedad    = 1,
+  id_obs        = NA)
+```
+
+Fichas de los clientes tipo de la Tabla 24 (las mismas que en la P2), con un año de póliza. Sin efecto de agencia en el modelo, sus clientes se predicen igual en una agencia nueva que en cualquier otra.
+
+```{r}
+#| label: p3-prediccion
+
+p_tip <- predict(m_olre, newdata = clientes, type = "link", se.fit = TRUE, re.form = NA)
+
+set.seed(SEMILLA_CURSO)
+V      <- vcov(m_olre, full = TRUE)
+sims   <- MASS::mvrnorm(2000, c(fixef(m_olre)$cond, getME(m_olre, "theta")), V)
+s2_sim <- exp(2 * sims[, grep("^theta", colnames(V))])
+X_cli  <- model.matrix(delete.response(terms(m_olre)), clientes)
+X_car  <- model.matrix(delete.response(terms(m_olre)), dplyr::mutate(cartera, antiguedad = 1))
+media_cli <- exp(sims[, colnames(X_cli)] %*% t(X_cli) + s2_sim / 2)
+media_car <- rowMeans(exp(sims[, colnames(X_car)] %*% t(X_car) + s2_sim / 2))
+
+p0 <- \(m, s) integrate(\(t) dpois(0, exp(t)) * dnorm(t, m, s), -Inf, Inf)$value
+
+data.frame(cliente   = clientes$cliente,
+           media     = exp(p_tip$fit + s2_cli / 2),
+           media_inf = apply(media_cli, 2, quantile, 0.025),
+           media_sup = apply(media_cli, 2, quantile, 0.975),
+           P0        = sapply(seq_len(nrow(clientes)), \(i) p0(p_tip$fit[i], sqrt(p_tip$se.fit[i]^2 + s2_cli)))) |>
+  dplyr::mutate(dplyr::across(where(is.numeric), \(x) round(x, 3)))
+
+c(siniestros_por_cliente = mean(exp(predict(m_olre, newdata = dplyr::mutate(cartera, antiguedad = 1),
+                                            type = "link", re.form = NA) + s2_cli / 2)),
+  inf = quantile(media_car, 0.025, names = FALSE), sup = quantile(media_car, 0.975, names = FALSE)) |>
+  round(3)
+```
+
+Para cada cliente tipo, los siniestros esperados en un año, e\^(η + σ²/2), porque de un cliente nuevo no se conoce su efecto propio y se promedia sobre todos; el intervalo al 95 % sale de simular los parámetros del modelo (β y σ). P0 es la probabilidad de no dar ningún siniestro en el año, integrando sobre el efecto del cliente. La última línea es la media por cliente si la agencia nueva capta clientes como los de la cartera actual, con su intervalo.
+
+**Conclusión:** Como la agencia no cambia la tasa, los clientes de la agencia nueva se predicen con la tarifa de la P2, sin ningún ajuste por agencia. Con clientes como los actuales, la agencia nueva debe prever unos **0,15 siniestros por cliente y año** (IC 0,14–0,16), unos 15 por cada 100 clientes. Lo que más mueve la cifra es el tipo de cliente que capte: el joven urbano da 0,48 siniestros esperados (IC 0,39–0,60), la furgoneta comercial 0,31, la moto en ciudad 0,27, y el familiar rural y el conductor mayor 0,07. Para todos lo más probable es no dar ningún parte en el año (del 67 % del joven urbano al 93 % del familiar rural).
+
+## Conclusión de la P3
+
+**Resultado.** Las diferencias entre agencias que ve la dirección (tasas brutas de 0,08 a 0,23) se deben a los clientes y al azar, no a la agencia. El modelo de trabajo es el OLRE de la P2, que gana a la binomial negativa con región y agencia (AIC 5.487,3 frente a 5.517,1), y añadirle región y agencia no aporta nada (LR = 0, p = 0,75). No es que a unas agencias les hayan tocado clientes peores: el perfil de clientes es muy parecido en todas. Es que los clientes con la misma ficha son muy distintos entre sí (de 0,18 a 5,5 veces la tasa típica), y con unas 100 pólizas esa variabilidad mueve mucho la tasa de una agencia. Con el efecto de agencia en el modelo, los BLUP de las 30 agencias valen 0 %: el modelo no reconoce diferencias entre ellas. Queda, como mucho, un indicio débil de diferencias entre regiones (como factor fijo, p = 0,014, pero el BIC lo rechaza), que no justifica meter el territorio en la tarifa. La tarifa de la P2 no cambia.
+
+**Recomendación.** No intervenir ninguna agencia ni tratarla de forma distinta. Revisar la póliza de 23 siniestros de la agencia 24, que es la que explica su desviación. Para la agencia nueva, presupuestar unos 15 siniestros por cada 100 clientes y año, ajustando según el perfil de clientes que capte.
+
+**Cautelas.** No encontrar diferencias no prueba que no existan: con 6 regiones y unas 100 pólizas por agencia, un efecto territorial pequeño no se puede detectar. Conviene repetir el análisis cuando haya más años de datos. La tasa del primer año de póliza es menor que la de los siguientes (P5: 0,09 frente a 0,17), así que en el primer año de la agencia nueva, con todos los clientes recién captados, los siniestros pueden quedar por debajo de los 15 por cada 100.

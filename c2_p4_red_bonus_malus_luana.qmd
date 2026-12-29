@@ -1,0 +1,352 @@
+---
+title: "Caso 2 · Tarea 4: Dirección financiera (Bonus-Malus)"
+author: "Luana Cano (Equipo 18)"
+format:
+  html:
+    toc: true
+    code-fold: false
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+## Si nuestros clientes se mueven entre niveles como lo hicieron el año pasado, ¿cómo quedarán repartidos el año que viene? ¿La cartera está **mejorando o empeorando**? Contamos además con **crecer un 10 %**, y los clientes nuevos entran en el **nivel 3**, el de entrada. Necesitamos cuántos clientes habrá en cada nivel, y con qué margen podemos contar para presupuestar.
+
+## 1. Exploración de la tabla de cambio, marginales y mapa de calor
+
+Partimos de la cartera oficial del Equipo 18 (`cartera.csv`) y cruzamos el nivel de bonus-malus del año anterior (`bonus_malus_prev`, donde 1 = mejor tarifa y 5 = peor tarifa) con el del año actual (`bonus_malus_act`) para analizar los flujos de transición y comprobar si la cartera está mejorando o empeorando.
+
+```{r}
+# ==============================================================================
+# BLOQUE 1A (P4): CARGA, TABLA CUADRADA (cuad) Y MARGINALES (EQUIPO 18)
+# Qué busca: Construir la tabla 5x5 de cambio del Equipo 18, crear las variables
+# auxiliares (par, i, j, diagonal, sube1, baja1) y comparar los marginales.
+# ==============================================================================
+library(tidyverse)
+
+SEMILLA_CURSO <- 20252026L
+
+url_base <- paste0("https:", "//raw.githubusercontent.com/asunmayoral/GLM/master/caso2/datos_equipos_auto/equipo_18/")
+cartera  <- read_csv(paste0(url_base, "cartera.csv"), show_col_types = FALSE) |>
+  dplyr::mutate(
+    prev = factor(bonus_malus_prev, levels = 1:5),
+    act  = factor(bonus_malus_act,  levels = 1:5)
+  )
+
+# Tabla cuadrada 5x5 y formato largo (25 filas)
+tab_bm <- xtabs(~ prev + act, data = cartera)
+addmargins(tab_bm)
+
+cuad <- as.data.frame(tab_bm) |>
+  dplyr::mutate(
+    i        = as.integer(prev),
+    j        = as.integer(act),
+    par      = factor(paste(pmin(i, j), pmax(i, j), sep = "-")),
+    diagonal = factor(ifelse(i == j, "queda", "mueve")),
+    sube1    = as.integer(j == i + 1),
+    baja1    = as.integer(j == i - 1)
+  )
+
+# Deriva media sobre las pólizas
+niv <- as.integer(cartera$prev)
+nva <- as.integer(cartera$act)
+c(
+  nivel_medio_previo = round(mean(niv), 3),
+  nivel_medio_actual = round(mean(nva), 3),
+  deriva             = round(mean(nva - niv), 3),
+  pct_mejora         = round(100 * mean(nva < niv), 1),
+  pct_igual          = round(100 * mean(nva == niv), 1),
+  pct_empeora        = round(100 * mean(nva > niv), 1)
+)
+
+# Marginales previo vs actual (% en cada nivel)
+pct_prev <- 100 * prop.table(table(cartera$prev))
+pct_act  <- 100 * prop.table(table(cartera$act))
+knitr::kable(
+  round(rbind(Previo_pct = pct_prev, Actual_pct = pct_act, Cambio_pp = pct_act - pct_prev), 1),
+  caption = "Distribución marginal (%) de las pólizas por nivel Bonus-Malus (Equipo 18)"
+)
+```
+
+```{r}
+# ==============================================================================
+# BLOQUE 1B (P4): MAPA DE CALOR DE TRANSICIONES Y FLUJO NETO
+# Qué busca: Visualizar el porcentaje de destino por fila y el saldo neto de
+# pólizas entre cada par de niveles (i -> j menos j -> i).
+# ==============================================================================
+df_pct <- as.data.frame(prop.table(tab_bm, 1))
+p_izq <- ggplot(df_pct, aes(act, fct_rev(prev), fill = Freq)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = sprintf("%.1f%%", 100 * Freq)), size = 3.2) +
+  scale_fill_gradient(low = "#f7fbff", high = "#08519c", labels = scales::percent) +
+  labs(title = "Destino por fila (%)", x = "Nivel actual", y = "Nivel previo", fill = "% fila") +
+  theme_minimal()
+
+flujo <- tab_bm - t(tab_bm)
+df_flujo <- as.data.frame(as.table(flujo)) |>
+  dplyr::filter(as.integer(prev) < as.integer(act))
+p_der <- ggplot(df_flujo, aes(act, fct_rev(prev), fill = Freq)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = sprintf("%+d", Freq)), size = 3.5) +
+  scale_fill_gradient2(low = "#2166ac", mid = "white", high = "#b2182b", midpoint = 0) +
+  labs(title = "Flujo neto (i -> j menos j -> i)", x = "Nivel actual (j)", y = "Nivel previo (i)", fill = "Neto") +
+  theme_minimal()
+
+if (requireNamespace("patchwork", quietly = TRUE)) {
+  patchwork::wrap_plots(p_izq, p_der, nrow = 1)
+} else {
+  print(p_izq)
+  print(p_der)
+}
+```
+
+**Conclusión:** El mapa de calor refleja la regla operativa del sistema bonus-malus en nuestra cartera: la diagonal concentra la permanencia (en torno al 50 % en los niveles intermedios, 65,9 % en el nivel 5 y 94,2 % en el nivel 1 por efecto techo), mientras que los movimientos fuera de la diagonal se concentran casi exclusivamente en desplazamientos de un único escalón: bajar un nivel por bonificación sin siniestros (entre el 34,1 % y el 45,0 %) o subir un nivel por penalización (entre el 5,0 % y el 10,0 %). El flujo neto entre pares vecinos es marcadamente negativo (-246, -179, -113 y -38 pólizas), evidenciando que la cartera está mejorando: el nivel medio baja de 2,229 a 2,039 (deriva = -0,190), con un 25,2 % de pólizas mejorando frente a solo un 5,8 % empeorando. Hay además dos movimientos que no aparecen nunca: ninguna póliza baja más de un nivel en un año, y solo 10 suben dos niveles (y ninguna tres o más). La regla del bonus-malus deja pocos caminos posibles, y eso habrá que tenerlo en cuenta al modelar (apartado 4).
+
+## 2. Contrastes de simetría, homogeneidad marginal y escalera ordinal
+
+```{r}
+
+# ==============================================================================
+# BLOQUE 2A (P4): CONTRASTES DE SIMETRÍA Y HOMOGENEIDAD MARGINAL
+# Qué busca: Contrastar si el intercambio entre niveles es simétrico y si las
+# distribuciones marginales han cambiado de un año a otro.
+# ==============================================================================
+# Se filtran los 3 pares con suma cero absoluta (1-4, 1-5, 2-5) para evitar log(0)
+cuad_pos <- dplyr::filter(cuad, ave(Freq, par, FUN = sum) > 0)
+
+m_sim <- glm(Freq ~ par, family = poisson, data = cuad_pos)
+m_qs  <- glm(Freq ~ prev + act + par, family = poisson, data = cuad_pos)
+
+lrt_hm <- anova(m_sim, m_qs, test = "LRT")
+tabla_sim <- rbind(
+  Simetria_vs_Saturado      = c(Deviance = round(deviance(m_sim), 2), gl = df.residual(m_sim),
+                                p_valor  = signif(pchisq(deviance(m_sim), df.residual(m_sim), lower.tail = FALSE), 3)),
+  Cuasisimetria_vs_Saturado = c(Deviance = round(deviance(m_qs), 2), gl = df.residual(m_qs),
+                                p_valor  = signif(pchisq(deviance(m_qs), df.residual(m_qs), lower.tail = FALSE), 3)),
+  Homogeneidad_Marginal     = c(Deviance = round(lrt_hm$Deviance[2], 2), gl = lrt_hm$Df[2],
+                                p_valor  = signif(lrt_hm$`Pr(>Chi)`[2], 3))
+)
+knitr::kable(tabla_sim, caption = "Contrastes de simetría y homogeneidad marginal (Equipo 18)")
+```
+
+Simetría (`Freq ~ par`): entre dos niveles cualesquiera pasan tantas pólizas en un sentido como en el otro. Cuasi-simetría (`+ prev + act`): lo mismo, pero dejando libres los marginales. La homogeneidad marginal (el reparto de niveles es el mismo los dos años) no es un modelo log-lineal: se contrasta como simetría frente a cuasi-simetría. Los tres pares que valen 0 en los dos sentidos no aportan información y se quitan, por eso los gl son 7 y 3 en lugar de 10 y 6.
+
+**Conclusión:** Los contrastes rechazan tanto la simetría (G² = 430,68; p = 6,24 × 10⁻⁸⁹) como la homogeneidad marginal (G² = 370,76; p = 5,76 × 10⁻⁷⁹), confirmando una deriva neta significativa de la cartera hacia mejores tarifas. Tampoco ajusta la cuasi-simetría (G² = 59,92 con 3 gl, p = 6,11 × 10⁻¹³): aun dejando libres los marginales, el intercambio entre niveles no es simétrico. Es lo esperable con la regla del bonus-malus, que permite bajar como mucho un nivel al año pero subir hasta dos, así que los flujos de bajada y de subida no pueden ser espejo uno del otro. Por eso el p de la homogeneidad marginal se lee con cautela, porque se calcula dentro de un modelo que no ajusta; pero la deriva se ve directamente en los datos: el nivel 1 gana 8,2 puntos y todos los demás pierden.
+
+## 3. Escalera de modelos ordinales
+
+```{r}
+# ==============================================================================
+# BLOQUE 2B (P4): ESCALERA DE MODELOS LOG-LINEALES ORDINALES
+# Qué busca: Aprovechar el orden de los niveles (1 a 5) para seleccionar el
+# modelo parsimonioso que mejor explique la dinámica de transición.
+# ==============================================================================
+m_indep <- glm(Freq ~ prev + act, family = poisson, data = cuad)
+m_unif  <- glm(Freq ~ prev + act + I(i * j), family = poisson, data = cuad)
+m_iner  <- glm(Freq ~ prev + act + I(i * j) + diagonal, family = poisson, data = cuad)
+m_sube1 <- glm(Freq ~ prev + act + diagonal + sube1, family = poisson, data = cuad)
+m_pasos <- glm(Freq ~ prev + act + diagonal + sube1 + baja1, family = poisson, data = cuad)
+
+ajuste <- function(m) c(
+  Deviance = round(deviance(m), 2),
+  gl       = df.residual(m),
+  p_ajuste = signif(pchisq(deviance(m), df.residual(m), lower.tail = FALSE), 3),
+  AIC      = round(AIC(m), 1)
+)
+
+tabla_ord <- rbind(
+  Independencia       = ajuste(m_indep),
+  Asoc_Uniforme       = ajuste(m_unif),
+  Inercia_Gradiente   = ajuste(m_iner),
+  Inercia_Sube1       = ajuste(m_sube1),
+  Inercia_Sube1_Baja1 = ajuste(m_pasos)
+)
+knitr::kable(tabla_ord, caption = "Comparación de modelos log-lineales ordinales (Equipo 18)")
+print(anova(m_sube1, m_pasos, test = "LRT"))
+
+# Residuos de Pearson del mejor modelo de la escalera
+xtabs(round(rstandard(m_pasos, type = "pearson"), 2) ~ prev + act, data = cuad)
+```
+
+Cada modelo añade un término a la independencia: un gradiente común entre niveles vecinos (`I(i * j)`), una propensión a quedarse en el mismo nivel (`diagonal`) y los pasos de un nivel hacia arriba (`sube1`) y hacia abajo (`baja1`). El ajuste se mide frente al saturado (`p_ajuste`): un modelo ajusta si su deviance no es mayor de lo que cabe esperar por azar con sus gl.
+
+**Conclusión:** En la escalera ordinal, añadir únicamente sube1 resulta insuficiente (G² = 1878,12) porque en nuestra cartera el movimiento dominante fuera de la diagonal es el descenso de un escalón (baja1). Al incorporar ambos pasos (Freq \~ prev + act + diagonal + sube1 + baja1), la deviance desciende a 35,57 con 13 gl (eliminando el 99,2 % de la falta de ajuste frente a la independencia) y alcanza el menor AIC (155,6). Pero **no ajusta**: frente al saturado, p = 0,0007 (con 13 gl, la deviance no debería pasar de 22,4). Los residuos dicen dónde falla: 9 de las 25 celdas pasan de \|2\| y la peor llega a 3,9. Se concentran en el nivel 1 (más pólizas se quedan y menos suben de lo que predice el modelo) y en las celdas de saltos (subir del 1 al 3, por encima; los saltos que nunca se dan, por debajo). El modelo reparte probabilidad en movimientos que la regla no permite, como bajar del 5 al 1, y trata igual quedarse en un nivel intermedio que en los extremos.
+
+## 4. Ceros estructurales: un modelo que ajuste
+
+```{r}
+#| label: p4-modelo-final
+
+# Solo los movimientos que se dan en la cartera: bajar 1, quedarse, subir 1 o subir 2
+banda <- dplyr::filter(cuad, j - i >= -1, j - i <= 2) |>
+  dplyr::mutate(queda1 = as.integer(i == 1 & j == 1),     # quedarse en el nivel 1
+                queda5 = as.integer(i == 5 & j == 5))     # quedarse en el nivel 5
+c(celdas = nrow(banda), pólizas = sum(banda$Freq))
+
+m_banda <- glm(Freq ~ prev + act + diagonal + sube1, family = poisson, data = banda)
+m_q1    <- update(m_banda, . ~ . + queda1)
+m_q15   <- update(m_q1, . ~ . + queda5)
+
+knitr::kable(rbind(Inercia_Sube1         = ajuste(m_banda),
+                   Inercia_Nivel1_Sube1  = ajuste(m_q1),
+                   Inercia_Nivel15_Sube1 = ajuste(m_q15)),
+             caption = "Modelos sobre los movimientos posibles (Equipo 18)")
+anova(m_banda, m_q1, m_q15, test = "LRT")                        # ¿inercia propia en el nivel 1? ¿y en el 5?
+anova(update(m_q1, . ~ . - sube1), m_q1, test = "LRT")           # ¿hace falta sube1?
+
+# Inercia extra del nivel 1 y paso hacia arriba (razón de frecuencias, IC 95 %)
+round(exp(cbind(estimacion = coef(m_q1), confint.default(m_q1)))[c("queda1", "sube1"), ], 3)
+```
+
+Las celdas que nunca se dan son **ceros estructurales**: no faltan por azar, sino porque la regla no permite esos movimientos (con cientos de pólizas en cada fila, ninguna baja dos niveles). Se quitan de los datos y quedan 16 celdas, las de bajar 1, quedarse, subir 1 y subir 2; los gl se cuentan sobre ellas. `baja1` ya no hace falta: con solo cuatro movimientos posibles por fila, queda recogido por los efectos de fila y columna. Los apuntes sugieren dejar que la inercia varíe con el nivel si hace falta («un factor con un nivel por celda diagonal»), y aquí hay un motivo: en el nivel 1 no se puede bajar y en el 5 no se puede subir, así que quedarse en los extremos no significa lo mismo que en el 2, el 3 o el 4. `queda1` y `queda5` añaden una inercia propia a cada extremo, y se contrasta si hacen falta.
+
+**Conclusión:** Sin las celdas imposibles, el modelo de inercia y paso hacia arriba casi ajusta (p = 0,049). Dando al nivel 1 una inercia propia ajusta con holgura: deviance 2,59 con 4 gl, p = 0,63, y el menor AIC (122,6). El nivel 1 sí es distinto (p = 0,003): quedarse en él es 1,74 veces más frecuente de lo que daría la inercia común (IC 1,20–2,53). El nivel 5 no (p = 0,53): se comporta como los intermedios. La razón está en cuántas pólizas atrapa cada extremo: en el nivel 1 se quedan todas las que bajarían, que son muchas (entre un tercio y casi la mitad de cada nivel baja cada año); en el 5, las que subirían, que son pocas (5–10 %). El paso de un nivel hacia arriba también es necesario (p \< 0,001). **Modelo final: inercia común, inercia propia del nivel 1 y paso hacia arriba, sobre los movimientos posibles.**
+
+## 5. Diagnóstico del modelo y proyección para el próximo año (+10 % en nivel 3)
+
+```{r}
+# ==============================================================================
+# BLOQUE 3A (P4): DIAGNÓSTICO DEL MODELO ELEGIDO Y MATRIZ DE TRANSICIÓN
+# Qué busca: Verificar los residuos del modelo final en el mosaico y obtener
+# la matriz de probabilidades de transición P(j | i).
+# ==============================================================================
+m_final <- m_q1
+celdas  <- m_final$data                                   # las 16 celdas posibles
+
+# Diagnóstico visual: mosaico de residuos de Pearson
+mu_cambio <- xtabs(fitted(m_final) ~ prev + act, data = celdas)   # 0 en las celdas imposibles
+if (requireNamespace("vcd", quietly = TRUE)) {
+  vcd::mosaic(
+    xtabs(Freq ~ prev + act, data = cuad),
+    shade = TRUE, legend = TRUE,
+    expected = mu_cambio, df = df.residual(m_final),
+    main = "Mosaico de residuos del modelo elegido (Equipo 18)",
+    labeling_args = list(set_varnames = c(prev = "Nivel previo", act = "Nivel actual"))
+  )
+}
+print(xtabs(round(residuals(m_final, type = "pearson"), 2) ~ prev + act, data = celdas))
+
+# Matriz de probabilidades de transición P(j | i)
+P <- mu_cambio / rowSums(mu_cambio)
+knitr::kable(round(P, 3), caption = "Matriz de probabilidades de transición estimadas P(j | i)")
+knitr::kable(round(prop.table(tab_bm, 1), 3), caption = "Matriz de transición observada (% por fila)")
+```
+
+El mosaico compara cada celda con lo que espera el modelo final (las celdas imposibles tienen frecuencia esperada 0 y no cuentan); debajo, los mismos residuos de Pearson en tabla. P(j \| i) es la probabilidad de acabar en el nivel j viniendo del i: las frecuencias esperadas de cada fila divididas por su total. Se compara con la observada.
+
+**Conclusión:** El modelo final no deja discrepancias: ninguna baldosa del mosaico sale coloreada, todos los residuos están por debajo de 1 en valor absoluto y el contraste de Pearson de la leyenda no rechaza (p = 0,66). Las probabilidades de transición estimadas coinciden casi exactamente con las observadas y dan probabilidad 0 a los movimientos imposibles. Cada año baja un nivel entre el 33 % (desde el 5) y el 45 % (desde el 2) de las pólizas, sube uno entre el 5 % y el 9 %, y subir dos niveles no llega al 1 %.
+
+```{r}
+# ==============================================================================
+# BLOQUE 3B (P4): PROYECCIÓN (+10% EN NIVEL 3), SIMULACIÓN IP 95% Y GRÁFICO
+# Qué busca: Proyectar la cartera actual al próximo año, sumar el +10% de
+# clientes nuevos en el nivel 3 sin reevaluar y simular 5000 réplicas para
+# obtener los intervalos de predicción al 95% para presupuestar.
+# ==============================================================================
+n_act <- as.vector(colSums(xtabs(Freq ~ prev + act, data = cuad))) # 2924 pólizas actuales
+
+# A) Cartera cerrada (mismas 2924 pólizas)
+n_prox_cerrada <- drop(n_act %*% P)
+
+# B) Con crecimiento del +10% entrando en el nivel 3 DESPUÉS de las transiciones
+n_nuevos    <- round(0.10 * sum(n_act)) # 292 clientes nuevos
+altas_n3    <- c(0, 0, n_nuevos, 0, 0)
+n_prox_crec <- n_prox_cerrada + altas_n3
+
+# Simulación de incertidumbre (5000 réplicas: estimación de parámetros + azar multinomial)
+set.seed(SEMILLA_CURSO)
+X_mod   <- model.matrix(m_final)
+coef_ok <- !is.na(coef(m_final))
+
+sims <- t(replicate(5000, {
+  b  <- MASS::mvrnorm(1, coef(m_final)[coef_ok], vcov(m_final)[coef_ok, coef_ok])
+  M  <- matrix(0, 5, 5)
+  M[cbind(celdas$i, celdas$j)] <- exp(X_mod[, coef_ok] %*% b)
+  Pb <- M / rowSums(M)
+  
+  esp_cerrada  <- drop(n_act %*% Pb)
+  real_cerrada <- rowSums(sapply(1:5, \(i) rmultinom(1, n_act[i], Pb[i, ])))
+  
+  esp_crec     <- esp_cerrada + altas_n3
+  real_crec    <- real_cerrada + altas_n3
+  
+  c(esp_cerrada, real_cerrada, esp_crec, real_crec)
+}))
+
+tabla_proyeccion <- data.frame(
+  Nivel             = 1:5,
+  Actual            = n_act,
+  Actual_pct        = round(100 * n_act / sum(n_act), 1),
+  Prox_Sin_Crec     = round(n_prox_cerrada),
+  Prox_Con_Crec_10  = round(n_prox_crec),
+  Prox_Crec_pct     = round(100 * n_prox_crec / sum(n_prox_crec), 1),
+  IC95_Esp_Crec_Inf = round(apply(sims[, 11:15], 2, quantile, 0.025)),
+  IC95_Esp_Crec_Sup = round(apply(sims[, 11:15], 2, quantile, 0.975)),
+  IP95_Presup_Inf   = round(apply(sims[, 16:20], 2, quantile, 0.025)),
+  IP95_Presup_Sup   = round(apply(sims[, 16:20], 2, quantile, 0.975))
+)
+
+knitr::kable(tabla_proyeccion, caption = "Proyección de clientes por nivel Bonus-Malus y márgenes al 95% (Equipo 18)")
+
+# Nivel medio esperado el año próximo (con y sin crecimiento)
+cat(sprintf(
+  "\nNivel medio actual: %.3f | Próximo (sin crec.): %.3f | Próximo (+10%% en N3): %.3f\n",
+  sum((1:5) * n_act) / sum(n_act),
+  sum((1:5) * n_prox_cerrada) / sum(n_prox_cerrada),
+  sum((1:5) * n_prox_crec) / sum(n_prox_crec)
+))
+
+# Gráfico comparativo limpio: Actual vs Próximo Año (+10% en Nivel 3) con IP 95%
+df_plot <- dplyr::bind_rows(
+  tibble::tibble(Nivel = factor(1:5), Escenario = "1. Actual", Clientes = n_act, low = NA, high = NA),
+  tibble::tibble(Nivel = factor(1:5), Escenario = "2. Próximo (sin crec.)", Clientes = n_prox_cerrada, low = NA, high = NA),
+  tibble::tibble(
+    Nivel     = factor(1:5),
+    Escenario = "3. Próximo (+10% en nivel 3)",
+    Clientes  = n_prox_crec,
+    low       = apply(sims[, 16:20], 2, quantile, 0.025),
+    high      = apply(sims[, 16:20], 2, quantile, 0.975)
+  )
+)
+
+ggplot(df_plot, aes(x = Nivel, y = Clientes, fill = Escenario)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.72) +
+  geom_errorbar(
+    aes(ymin = low, ymax = high),
+    position = position_dodge(width = 0.8),
+    width = 0.25, linewidth = 0.7, na.rm = TRUE
+  ) +
+  geom_text(
+    aes(y = ifelse(is.na(high), Clientes, high), label = round(Clientes)),
+    position = position_dodge(width = 0.8),
+    vjust = -0.45, size = 3
+  ) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.14))) +
+  scale_fill_manual(values = c("#9ecae1", "#4292c6", "#084594")) +
+  labs(
+    title    = "Proyección de la cartera Bonus-Malus para el próximo año (Equipo 18)",
+    subtitle = "Barras de error: Intervalo de Predicción al 95% (+10% de altas en nivel 3)",
+    x        = "Nivel Bonus-Malus (1 = mejor tarifa ... 5 = peor tarifa)",
+    y        = "Número de pólizas",
+    fill     = NULL
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+## 6. Conclusión de la P4 (Dirección financiera)
+
+1.  **Evolución de la cartera (mejora neta):** La cartera está mejorando de forma sostenida. El nivel medio desciende de 2,229 a 2,039 en el último año (deriva = -0,190), y seguirá bajando hasta 1,882 en cartera cerrada (o 1,984 tras incorporar los nuevos clientes). Esto ocurre porque el flujo de bonificación por ausencia de siniestros (bajar 1 nivel, con probabilidades entre el 33,0 % y el 45,0 %) supera ampliamente al flujo de penalización (subir 1 nivel, entre el 5,3 % y el 9,3 %). Financieramente, la concentración creciente en el nivel 1 (que pasará de 1.414 a 1.610 pólizas) implicará un mayor volumen de descuentos aplicados sobre la prima base.
+
+2.  **Modelo log-lineal seleccionado:** Ningún modelo de la escalera ordinal ajusta con la tabla completa: el mejor (`Freq ~ prev + act + diagonal + sube1 + baja1`) reduce la deviance en un 99,2 % respecto a la independencia, pero aún se rechaza frente al saturado (p = 0,0007), porque reparte probabilidad en movimientos que la regla del bonus-malus no permite. Quitando esos ceros estructurales (quedan 16 movimientos posibles: bajar 1, quedarse, subir 1 o 2) y dando al nivel 1 una inercia propia, porque en él se quedan todas las pólizas que bajarían si pudieran, el modelo `Freq ~ prev + act + diagonal + queda1 + sube1` ajusta con holgura (G² = 2,59 con 4 gl, p = 0,63, AIC = 122,6), deja todos los residuos de Pearson por debajo de 1 y reproduce casi exactamente las probabilidades de transición observadas. El nivel 5 no necesita inercia propia (p = 0,53).
+
+3.  **Reparto esperado el próximo año y margen presupuestario (+10 % en nivel 3):** Si la cartera se mantuviera cerrada (2.924 pólizas), el reparto esperado sería de 1.610, 569, 373, 224 y 148 pólizas en los niveles 1 a 5 respectivamente. Al incorporar el crecimiento del +10 % (292 clientes nuevos en el nivel 3, totalizando 3.216 pólizas), el reparto esperado y los Intervalos de Predicción al 95 % (IP95) para presupuestar son:
+
+    -   **Nivel 1 (máximo bonus):** 1.610 pólizas (50,0 %), con margen IP 95 % entre `r tabla_proyeccion$IP95_Presup_Inf[1]` y `r tabla_proyeccion$IP95_Presup_Sup[1]` pólizas.
+    -   **Nivel 2:** 569 pólizas (17,7 %), con margen IP 95 % entre `r tabla_proyeccion$IP95_Presup_Inf[2]` y `r tabla_proyeccion$IP95_Presup_Sup[2]` pólizas.
+    -   **Nivel 3 (nivel de entrada):** 665 pólizas (20,7 %), con margen IP 95 % entre `r tabla_proyeccion$IP95_Presup_Inf[3]` y `r tabla_proyeccion$IP95_Presup_Sup[3]` pólizas.
+    -   **Nivel 4:** 224 pólizas (7,0 %), con margen IP 95 % entre `r tabla_proyeccion$IP95_Presup_Inf[4]` y `r tabla_proyeccion$IP95_Presup_Sup[4]` pólizas.
+    -   **Nivel 5 (máximo malus):** 148 pólizas (4,6 %), con margen IP 95 % entre `r tabla_proyeccion$IP95_Presup_Inf[5]` y `r tabla_proyeccion$IP95_Presup_Sup[5]` pólizas.
+
+4.  **Supuestos asumidos:** El presupuesto asume (i) estabilidad en las probabilidades de transición P(j \| i) respecto al último ejercicio; (ii) cartera actual cerrada sin bajas diferenciales según el nivel de tarifa, cuando en realidad la cartera sí tiene bajas (P5): si se concentraran en algún nivel, el reparto cambiaría; (iii) entrada íntegra del +10 % de altas nuevas en el nivel 3 sin reevaluación hasta su segundo año en cartera; y (iv) la regla del bonus-malus no cambia, de modo que siguen sin ser posibles los movimientos que no se han dado (bajar dos o más niveles, subir tres o más). El intervalo de predicción recoge la incertidumbre de la estimación y el azar de quién se mueve, no el incumplimiento de estos supuestos.
